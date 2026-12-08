@@ -30,19 +30,20 @@ echo [1/7] Checking Node.js and PostgreSQL...
 set "NEED_NODE="
 where node >nul 2>nul || set "NEED_NODE=1"
 
-call :find_psql
-set "NEED_PG="
-if not defined PSQL set "NEED_PG=1"
 
-if defined NEED_NODE call :need_admin || goto :fail
-if defined NEED_PG call :need_admin || goto :fail
+rem call :find_psql
+rem set "NEED_PG="
+rem if not defined PSQL set "NEED_PG=1"
 
-if defined NEED_NODE call :install_node || goto :fail
-if defined NEED_PG call :install_postgres || goto :fail
+rem if defined NEED_NODE call :need_admin || goto :fail
+rem if defined NEED_PG call :need_admin || goto :fail
 
-for /f "delims=" %%v in ('node -v') do echo       Node %%v
-echo       PostgreSQL at !PSQL!
-echo.
+rem if defined NEED_NODE call :install_node || goto :fail
+rem if defined NEED_PG call :install_postgres || goto :fail
+
+rem for /f "delims=" %%v in ('node -v') do echo       Node %%v
+rem echo       PostgreSQL at !PSQL!
+rem echo.
 
 rem ------------------------------------------------------------- Packages --
 echo [2/7] Checking packages...
@@ -77,19 +78,27 @@ echo.
 
 rem ------------------------------------------------------------- Database --
 echo [3/7] Preparing the database...
+call :find_psql
+if not defined PSQL (
+  echo       [!] PostgreSQL was not found on this computer.
+  goto :fail
+)
 if not exist "server\.env" (
   call :create_database
   if errorlevel 1 goto :fail
 )
-pushd server
-call npm run db:migrate
-if errorlevel 1 (
-  popd
-  echo       [!] The database could not be reached.
-  echo           Check that PostgreSQL is running, then run this again.
-  goto :fail
-)
-popd
+call :migrate
+if not errorlevel 1 goto :db_ok
+rem Repair only for a wrong password (28P01) or a missing database (3D000).
+findstr /c:"28P01" /c:"3D000" "%MIG_LOG%" >nul
+if errorlevel 1 goto :fail
+echo.
+echo       The saved database login does not work. Setting it up again.
+call :create_database
+if errorlevel 1 goto :fail
+call :migrate
+if errorlevel 1 goto :fail
+:db_ok
 echo       Tables up to date.
 echo.
 
@@ -179,7 +188,7 @@ rem -- should not be preferred to the one actually being used.
 set "PSQL="
 where psql >nul 2>nul && set "PSQL=psql"
 if defined PSQL exit /b 0
-for %%v in (18 17 16 15 14 13) do (
+for %%v in (20 19 18 17 16 15 14 13) do (
   if not defined PSQL (
     if exist "C:\Program Files\PostgreSQL\%%v\bin\psql.exe" (
       set "PSQL=C:\Program Files\PostgreSQL\%%v\bin\psql.exe"
@@ -241,28 +250,48 @@ echo       Its administrator password is in postgres-password.txt - keep that fi
 exit /b 0
 
 
-rem -- First run only: the app's own role and database, and server\.env.
+rem -- Runs the table update and keeps its output, so the error can be checked.
+:migrate
+set "MIG_LOG=%TEMP%\benesys-migrate.log"
+pushd server
+call npm run db:migrate > "%MIG_LOG%" 2>&1
+set "MIG_RC=!errorlevel!"
+popd
+type "%MIG_LOG%"
+exit /b !MIG_RC!
+
+
+rem -- Creates or repairs the app's role, database and server\.env.
+rem -- Safe to run again: existing data is not touched.
 :create_database
 echo.
-echo       First-time set-up: creating the benesys_billing database.
+set "PGPASSWORD="
 if defined PG_SUPER set "PGPASSWORD=!PG_SUPER!"
 if not defined PG_SUPER set /p "PGPASSWORD=      Enter the PostgreSQL 'postgres' user password: "
 
 rem The app's own database password: random, and kept only in server\.env.
 for /f "usebackq delims=" %%p in (`node -e "console.log(require('crypto').randomBytes(18).toString('base64url'))"`) do set "APP_PW=%%p"
 
-"!PSQL!" -h localhost -U postgres -w -v pw="!APP_PW!" -f server\setup.sql
-if errorlevel 1 (
-  set "PGPASSWORD="
-  echo       [!] Could not create the database.
+set "SQL=%TEMP%\benesys-setup.sql"
+> "%SQL%" echo SELECT 'CREATE ROLE benesys_billing LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='benesys_billing') \gexec
+>> "%SQL%" echo ALTER ROLE benesys_billing WITH LOGIN PASSWORD :'pw';
+>> "%SQL%" echo SELECT 'CREATE DATABASE benesys_billing OWNER benesys_billing' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname='benesys_billing') \gexec
+>> "%SQL%" echo ALTER DATABASE benesys_billing OWNER TO benesys_billing;
+
+"!PSQL!" -h localhost -U postgres -d postgres -w -v ON_ERROR_STOP=1 -v pw="!APP_PW!" -f "%SQL%"
+set "SQL_RC=!errorlevel!"
+set "PGPASSWORD="
+del "%SQL%" >nul 2>nul
+if not "!SQL_RC!"=="0" (
+  echo       [!] Could not set up the database.
   echo           Is that the right password, and is PostgreSQL running?
   exit /b 1
 )
-set "PGPASSWORD="
 
-node -e "require('fs').writeFileSync('server/.env', 'DATABASE_URL=postgres://benesys_billing:' + process.env.APP_PW + '@localhost:5432/benesys_billing\nPORT=4747\n')"
+rem Only the DATABASE_URL line is replaced; other settings in .env are kept.
+node -e "const fs=require('fs'),f='server/.env';let l=fs.existsSync(f)?fs.readFileSync(f,'utf8').split(/\r?\n/).filter(x=>x&&x.indexOf('DATABASE_URL=')):['PORT=4747'];l.unshift('DATABASE_URL=postgres://benesys_billing:'+process.env.APP_PW+'@localhost:5432/benesys_billing');fs.writeFileSync(f,l.join('\n')+'\n')"
 if errorlevel 1 exit /b 1
-echo       Database created.
+echo       Database ready.
 exit /b 0
 
 
